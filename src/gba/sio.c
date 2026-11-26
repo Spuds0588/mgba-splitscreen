@@ -189,6 +189,16 @@ void GBASIOWriteSIOCNT(struct GBASIO* sio, uint16_t value) {
 		value &= 0xFF83;
 		value = GBASIOMultiplayerSetSlave(value, id || !connected);
 		value = GBASIOMultiplayerSetId(value, id);
+		if (!id && connected && GBASIOMultiplayerIsBusy(sio->siocnt) && !GBASIOMultiplayerIsBusy(value)) {
+			// The parent clears Start while its transfer is still running: the transfer stops
+			// there, Busy reads back 0 and no completion (nor IRQ) follows. Keeping Busy set made
+			// Four Swords' link setup (SIOCNT = 2000, then SIOCNT = SIOCNT | 4003) read back
+			// Busy and restart the parent with its IRQ armed: the old transfer then completed
+			// into the new setup and the parent waited forever on "Linking with other systems"
+			// whenever it pressed START less than a transfer after its own last probe.
+			mTimingDeschedule(&sio->p->timing, &sio->completeEvent);
+			sio->siocnt = GBASIOMultiplayerClearBusy(sio->siocnt);
+		}
 		value |= sio->siocnt & 0x00FC;
 
 		// SC appears to float in multi mode when not doing a transfer. While
