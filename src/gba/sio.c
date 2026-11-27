@@ -157,8 +157,18 @@ static void _startTransfer(struct GBASIO* sio) {
 
 void GBASIOWriteSIOCNT(struct GBASIO* sio, uint16_t value) {
 	if ((value ^ sio->siocnt) & 0x3000) {
+		enum GBASIOMode oldMode = sio->mode;
 		sio->siocnt = value & 0x3000;
 		_switchMode(sio);
+		if (sio->mode == GBA_SIO_MULTI && oldMode != GBA_SIO_MULTI) {
+			// No console has answered yet: every slot reads as "nobody". Left at 0, an empty
+			// slot can pass a game's checksum on the first read (0000 then eleven FFFF).
+			// Done here and not in _switchMode, which a state load also goes through.
+			sio->p->memory.io[GBA_REG(SIOMULTI0)] = 0xFFFF;
+			sio->p->memory.io[GBA_REG(SIOMULTI1)] = 0xFFFF;
+			sio->p->memory.io[GBA_REG(SIOMULTI2)] = 0xFFFF;
+			sio->p->memory.io[GBA_REG(SIOMULTI3)] = 0xFFFF;
+		}
 	}
 	int id = 0;
 	int connected = 0;
