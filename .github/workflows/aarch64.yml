@@ -1,0 +1,18 @@
+name: Build RPi aarch64 Core
+on: [workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: sudo apt-get update && sudo apt-get install -y cmake build-essential
+      - name: Compile core
+        run: |
+          cmake -S . -B build -DLIBMGBA_ONLY=ON -DBUILD_LIBRETRO_SPLITSCREEN=ON -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j$(nproc)
+      - name: Upload .so file
+        uses: actions/upload-artifact@v4
+        with:
+          name: mgba_splitscreen_libretro_aarch64
+          path: build/mgba_splitscreen_libretro.so
