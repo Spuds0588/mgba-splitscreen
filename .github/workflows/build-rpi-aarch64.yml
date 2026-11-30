@@ -16,3 +16,4 @@ jobs:
         with:
           name: mgba_splitscreen_libretro_aarch64
           path: build/mgba_splitscreen_libretro.so
+          retention-days: 1
