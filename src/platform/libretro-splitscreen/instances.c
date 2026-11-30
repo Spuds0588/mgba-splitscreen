@@ -21,16 +21,17 @@
 #include <mgba/gba/interface.h>
 #include <mgba/internal/gba/gba.h>
 #include <mgba/internal/gba/memory.h>
+#include <mgba/internal/gba/serialize.h>
 #include <mgba-util/audio-buffer.h>
 #include <mgba-util/memory.h>
 
+#include <errno.h>
+#include <sys/stat.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 static void _spResetAudioPost(void); /* defined with the audio helpers */
-#include <mgba-util/vfs.h>
-
-#include <stdio.h>
-#include <string.h>
-
-#include <stddef.h> /* offsetof */
 
 /* Livelock guard, same cap as the Rust loop. */
 #define SP_MAX_STEPS 100000
@@ -87,6 +88,264 @@ static void _lockstepPlayerIdChanged(struct mLockstepUser* user, int id) {
 
 #define SP_AUDIO_ALPHA (1.0f / 180.0f)
 
+void sp_update_audio_rates(struct sp_manager* sp) {
+	for (int i = 0; i < sp->nPlayers; ++i) {
+		struct sp_player* p = &sp->players[i];
+		struct mCore* core = p->core;
+		unsigned rate = core->audioSampleRate(core);
+		if (rate == p->audioRate) {
+			continue;
+		}
+		p->audioRate = rate;
+		double samples = (double) rate * core->frameCycles(core) / core->frequency(core);
+		size_t frames = (size_t) samples + 1;
+		size_t capacity = frames * 2;
+		core->setAudioBufferSize(core, capacity < 0x4000 ? capacity : 0x4000);
+		sp->audioEma[i] = (float) samples;
+		if (i == 0) {
+			sp->samplesPerFrame = frames;
+		}
+	}
+}
+
+/* ---- Single-ROM battery saves ---- */
+
+static bool _spIsSeparator(char c) {
+	return c == '/' || c == '\\';
+}
+
+#ifdef _WIN32
+static bool _spWidePath(const char* path, wchar_t wide[PATH_MAX]) {
+	return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, PATH_MAX) != 0;
+}
+#endif
+
+void sp_save_base(char base[PATH_MAX], const char* romPath, const char* saveDir) {
+	base[0] = '\0';
+	if (!romPath || !romPath[0]) {
+		_spLog("battery persistence disabled: missing ROM path");
+		return;
+	}
+	const char* name = romPath;
+#ifdef _WIN32
+	if (isalpha((unsigned char) name[0]) && name[1] == ':') {
+		name += 2;
+	}
+#endif
+	for (const char* c = name; *c; ++c) {
+		if (_spIsSeparator(*c)) {
+			name = c + 1;
+		}
+	}
+	const char* dot = strrchr(name, '.');
+	size_t nameLen = dot ? (size_t) (dot - name) : strlen(name);
+	if (!nameLen || strcmp(name, "..") == 0) {
+		_spLog("battery persistence disabled: missing ROM basename");
+		return;
+	}
+
+	char directory[PATH_MAX];
+	int dirLen;
+	if (saveDir && saveDir[0]) {
+		dirLen = snprintf(directory, sizeof(directory), "%s", saveDir);
+	} else if (name == romPath) {
+		dirLen = snprintf(directory, sizeof(directory), ".");
+#ifdef _WIN32
+	} else if (name == romPath + 2 && romPath[1] == ':') {
+		dirLen = snprintf(directory, sizeof(directory), "%.2s.", romPath);
+#endif
+	} else if ((size_t) (name - romPath) < sizeof(directory)) {
+		/* Retain the final separator so roots such as / and C:\ stay intact. */
+		dirLen = snprintf(directory, sizeof(directory), "%.*s", (int) (name - romPath), romPath);
+	} else {
+		dirLen = -1;
+	}
+	if (dirLen <= 0 || (size_t) dirLen >= sizeof(directory) || nameLen >= PATH_MAX) {
+		_spLog("battery persistence disabled: save path is too long");
+		return;
+	}
+#ifndef _WIN32
+	if ((!saveDir || !saveDir[0]) && name != romPath) {
+		for (int i = 0; i < dirLen; ++i) {
+			if (directory[i] == '\\') {
+				directory[i] = '/';
+			}
+		}
+	}
+#endif
+#ifdef _WIN32
+	const char* separator = _spIsSeparator(directory[dirLen - 1]) ? "" : "/";
+#else
+	/* A backslash in a frontend-provided Unix directory is literal. */
+	const char* separator = directory[dirLen - 1] == '/' ? "" : "/";
+#endif
+	int len = snprintf(base, PATH_MAX, "%s%s%.*s", directory, separator, (int) nameLen, name);
+	if (len <= 0 || (size_t) len + sizeof(".srm4") > PATH_MAX) {
+		_spLog("battery persistence disabled: save path is too long");
+		base[0] = '\0';
+		return;
+	}
+#ifdef _WIN32
+	wchar_t wide[PATH_MAX];
+	/* Query the directory's "." entry as GetFileAttributesW rejects bare
+	 * UNC share roots. Keep the saved path itself unchanged. */
+	char directoryEntry[PATH_MAX];
+	int entryLen = snprintf(directoryEntry, sizeof(directoryEntry), "%s%s.", directory, separator);
+	DWORD attributes = INVALID_FILE_ATTRIBUTES;
+	if (entryLen > 0 && (size_t) entryLen < sizeof(directoryEntry) && _spWidePath(directoryEntry, wide)) {
+		attributes = GetFileAttributesW(wide);
+	}
+	bool usable = attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY);
+#else
+	struct stat st;
+	bool usable = stat(directory, &st) == 0 && S_ISDIR(st.st_mode);
+#endif
+	if (!usable) {
+		_spLog("battery persistence disabled: unusable save directory '%s'", directory);
+		base[0] = '\0';
+	}
+}
+
+static bool _spReadSave(struct sp_player* p, int index) {
+#ifdef _WIN32
+	wchar_t path[PATH_MAX];
+	if (!_spWidePath(p->savePath, path)) {
+		_spLog("player %d: invalid battery save path", index + 1);
+		return false;
+	}
+	FILE* file = _wfopen(path, L"rb");
+#else
+	struct stat st;
+	if (lstat(p->savePath, &st) == 0 && !S_ISREG(st.st_mode)) {
+		_spLog("player %d: battery save path is not a regular file", index + 1);
+		return false;
+	}
+	FILE* file = fopen(p->savePath, "rb");
+#endif
+	if (!file) {
+		if (errno == ENOENT) {
+			return true;
+		}
+		_spLog("player %d: cannot open battery save: %s", index + 1, strerror(errno));
+		return false;
+	}
+	size_t count = fread(p->saveData, 1, p->saveSize, file);
+	int extra = fgetc(file);
+	const char* error = NULL;
+	if (ferror(file)) {
+		error = "read failed";
+	} else if (count >= sizeof("#RZIPv") - 1 && !memcmp(p->saveData, "#RZIPv", sizeof("#RZIPv") - 1)) {
+		error = "RetroArch RZIP save needs conversion to raw SRAM";
+	} else if (!count || extra != EOF) {
+		error = "empty or oversized file";
+	}
+	if (fclose(file) != 0 && !error) {
+		error = "close failed";
+	}
+	if (error) {
+		memset(p->saveData, 0xFF, p->saveSize);
+		_spLog("player %d: battery save import failed (%s)", index + 1, error);
+		return false;
+	}
+	return true;
+}
+
+static void _spSeedSave(struct sp_player* p, int index, const char* base,
+                        const struct sp_manager* outgoing) {
+	static const char* const suffixes[] = { ".srm", ".srm2", ".srm3", ".srm4" };
+	if (outgoing && index < outgoing->nPlayers) {
+		const struct sp_player* old = &outgoing->players[index];
+		memcpy(p->saveData, old->saveData, p->saveSize);
+		memcpy(p->savePath, old->savePath, sizeof(p->savePath));
+		p->saveWritable = old->saveWritable;
+	} else if (base && base[0]) {
+		int len = snprintf(p->savePath, sizeof(p->savePath), "%s%s", base, suffixes[index]);
+		if (len <= 0 || (size_t) len >= sizeof(p->savePath)) {
+			p->savePath[0] = '\0';
+			_spLog("player %d: battery save path is too long", index + 1);
+			return;
+		}
+		p->saveWritable = _spReadSave(p, index);
+	}
+}
+
+static void _spWriteSave(const struct sp_player* p, int index) {
+#ifdef _WIN32
+	wchar_t path[PATH_MAX];
+	wchar_t directory[PATH_MAX];
+	wchar_t temp[PATH_MAX] = { 0 };
+	if (!_spWidePath(p->savePath, path)) {
+		_spLog("player %d: invalid battery save path", index + 1);
+		return;
+	}
+	wcscpy(directory, path);
+	wchar_t* end = directory + wcslen(directory);
+	while (end > directory && end[-1] != L'/' && end[-1] != L'\\') {
+		--end;
+	}
+	*end = L'\0';
+	if (!directory[0] || !GetTempFileNameW(directory, L"mgb", 0, temp) || !temp[0]) {
+		_spLog("player %d: cannot create temporary battery save (Windows error %lu)",
+		       index + 1, (unsigned long) GetLastError());
+		return;
+	}
+	FILE* file = _wfopen(temp, L"wb");
+#else
+	char temp[PATH_MAX];
+	const char* end = strrchr(p->savePath, '/');
+	int len = snprintf(temp, sizeof(temp), "%.*s.mgba-save-XXXXXX",
+	                   end ? (int) (end + 1 - p->savePath) : 0, p->savePath);
+	if (len <= 0 || (size_t) len >= sizeof(temp)) {
+		_spLog("player %d: temporary battery save path is too long", index + 1);
+		return;
+	}
+	int fd = mkstemp(temp);
+	if (fd < 0) {
+		_spLog("player %d: cannot create temporary battery save: %s", index + 1, strerror(errno));
+		return;
+	}
+	FILE* file = fdopen(fd, "wb");
+#endif
+	int error = 0;
+	if (!file) {
+		error = errno ? errno : EIO;
+#ifndef _WIN32
+		close(fd);
+#endif
+	} else {
+		if (fwrite(p->saveData, 1, p->saveSize, file) != p->saveSize) {
+			error = errno ? errno : EIO;
+		}
+		if (fflush(file) != 0 && !error) {
+			error = errno ? errno : EIO;
+		}
+		if (fclose(file) != 0 && !error) {
+			error = errno ? errno : EIO;
+		}
+	}
+	if (error) {
+		_spLog("player %d: cannot write battery save: %s", index + 1, strerror(error));
+	} else {
+#ifdef _WIN32
+		if (MoveFileExW(temp, path, MOVEFILE_REPLACE_EXISTING)) {
+			return;
+		}
+		_spLog("player %d: cannot replace battery save (Windows error %lu)",
+		       index + 1, (unsigned long) GetLastError());
+#else
+		if (rename(temp, p->savePath) == 0) {
+			return;
+		}
+		_spLog("player %d: cannot replace battery save: %s", index + 1, strerror(errno));
+#endif
+	}
+#ifdef _WIN32
+	DeleteFileW(temp);
+#else
+	remove(temp);
+#endif
+}
+
 /* ---- Loading ---- */
 
 static bool _spLoadOne(struct sp_player* p, int index, const void* rom, size_t romSize) {
@@ -113,13 +372,28 @@ static bool _spLoadOne(struct sp_player* p, int index, const void* rom, size_t r
 	}
 	if (p->core->platform(p->core) != mPLATFORM_GBA) {
 		_spLog("[splitscreen] player %d: not a GBA ROM (GB/GBC in the GBA link subsystem is rejected)", index);
+		free(p->core);
+		p->core = NULL;
 		vfm->close(vfm);
 		return false;
 	}
 
 	mCoreInitConfig(p->core, NULL);
 	/* Repo gotcha: core->init() BEFORE handing the core any buffers. */
-	p->core->init(p->core);
+	if (!p->core->init(p->core)) {
+		mCoreConfigDeinit(&p->core->config);
+		free(p->core);
+		p->core = NULL;
+		vfm->close(vfm);
+		return false;
+	}
+	if (!p->core->loadROM(p->core, vfm)) {
+		struct GBA* gba = p->core->board;
+		if (gba->romVf != vfm && gba->mbVf != vfm) {
+			vfm->close(vfm);
+		}
+		return false;
+	}
 
 	p->videoBuf = anonymousMemoryMap(SP_VIDEO_W * SP_VIDEO_H * BYTES_PER_PIXEL);
 	if (!p->videoBuf) {
@@ -135,8 +409,7 @@ static bool _spLoadOne(struct sp_player* p, int index, const void* rom, size_t r
 	}
 	memset(p->snapshot, 0, SP_VIDEO_W * SP_VIDEO_H * BYTES_PER_PIXEL);
 
-	/* Battery save: flash-1M-sized buffer per player, wired after reset like
-	 * the upstream core's deferred setup (the frontend may fill it late). */
+	/* Each slot owns its flash-1M-sized backing buffer. */
 	p->saveData = anonymousMemoryMap(GBA_SIZE_FLASH1M);
 	if (!p->saveData) {
 		return false;
@@ -152,7 +425,6 @@ static bool _spLoadOne(struct sp_player* p, int index, const void* rom, size_t r
 	p->lockstepUser.playerIdChanged = _lockstepPlayerIdChanged;
 	GBASIOLockstepDriverCreate(&p->driver, &p->lockstepUser);
 
-	p->core->loadROM(p->core, vfm);
 	return true;
 }
 
@@ -169,54 +441,35 @@ static void _spAttachLink(struct sp_manager* sp) {
 	_spLog("[splitscreen] link attached: %d players on the virtual cable", n);
 }
 
-static void _spFinishLoad(struct sp_manager* sp, struct sp_video* vid) {
+static bool _spFinishLoad(struct sp_manager* sp, const char* saveBase,
+                          const struct sp_manager* outgoing) {
 	/* Attach link first, then load saves + reset (upstream defers save wiring
 	 * until after loadROM because the frontend copies into the buffer late;
 	 * here the buffer is ours, so wiring it before reset is safe and simpler). */
 	_spAttachLink(sp);
 	for (int i = 0; i < sp->nPlayers; ++i) {
 		struct sp_player* p = &sp->players[i];
-		struct VFile* save = VFileFromMemory(p->saveData, GBA_SIZE_FLASH1M);
+		_spSeedSave(p, i, saveBase, outgoing);
+		struct VFile* save = VFileFromMemory(p->saveData, p->saveSize);
+		if (!save) {
+			return false;
+		}
 		if (!p->core->loadSave(p->core, save)) {
 			save->close(save);
+			return false;
 		}
 		if (sp->linkAttached) {
 			p->core->setPeripheral(p->core, mPERIPH_GBA_LINK_PORT, &p->driver);
 		}
 		p->core->reset(p->core);
 		p->lastFrameCounter = p->core->frameCounter(p->core);
-		(void) vid;
 	}
-	/* Audio buffer sized like upstream's libretro core: per-frame production
-	 * is rate * frameCycles / frequency (548.6 frames at the default 32768
-	 * Hz), with 2x headroom for blip jitter (mGBA hard-caps at 0x4000). Done
-	 * after reset so the rate is valid; SOUNDBIAS rate changes resize live in
-	 * retro_run. Also seeds each player's drain EMA. */
-	for (int i = 0; i < sp->nPlayers; ++i) {
-		struct mCore* core = sp->players[i].core;
-		size_t samplesPerFrame = (size_t) (((uint64_t) core->audioSampleRate(core)
-			* (uint64_t) core->frameCycles(core)) / (uint64_t) core->frequency(core)) + 1;
-		size_t internal = samplesPerFrame * 2;
-		if (internal > 0x4000) {
-			internal = 0x4000;
-		}
-		core->setAudioBufferSize(core, internal);
-		if (i == 0) {
-			sp->samplesPerFrame = samplesPerFrame;
-		}
-		sp->audioEma[i] = (float) samplesPerFrame;
-	}
+	sp_update_audio_rates(sp);
+	return true;
 }
 
 bool sp_load(struct sp_manager* sp, int nPlayers, const void* rom, size_t romSize,
-             struct sp_video* vid) {
-	if (sp->nPlayers) {
-		/* Re-load on a live manager (e.g. the deferred load racing the menu
-		 * take): deinit first or the old cores/buffers leak. */
-		sp_deinit(sp);
-	}
-	memset(sp, 0, sizeof(*sp));
-	_spResetAudioPost();
+             const char* saveBase, const struct sp_manager* outgoing) {
 	if (nPlayers < 1 || nPlayers > SP_MAX_PLAYERS || !rom || !romSize) {
 		return false;
 	}
@@ -229,44 +482,49 @@ bool sp_load(struct sp_manager* sp, int nPlayers, const void* rom, size_t romSiz
 		}
 	}
 	if (ok) {
-		_spFinishLoad(sp, vid);
-	} else {
+		ok = _spFinishLoad(sp, saveBase, outgoing);
+	}
+	if (!ok) {
 		sp_deinit(sp);
 	}
 	return ok;
 }
 
+void sp_accept(struct sp_manager* sp) {
+	sp->saveAccepted = true;
+	_spResetAudioPost();
+}
+
 void sp_deinit(struct sp_manager* sp) {
-	for (int i = 0; i < SP_MAX_PLAYERS; ++i) {
+	for (int i = 0; i < sp->nPlayers; ++i) {
 		struct sp_player* p = &sp->players[i];
 		if (p->core) {
 			mCoreConfigDeinit(&p->core->config);
 			p->core->deinit(p->core);
-			p->core = NULL;
-		}
-		if (p->videoBuf) {
-			mappedMemoryFree(p->videoBuf, SP_VIDEO_W * SP_VIDEO_H * BYTES_PER_PIXEL);
-			p->videoBuf = NULL;
-		}
-		if (p->snapshot) {
-			mappedMemoryFree(p->snapshot, SP_VIDEO_W * SP_VIDEO_H * BYTES_PER_PIXEL);
-			p->snapshot = NULL;
-		}
-		if (p->saveData) {
-			mappedMemoryFree(p->saveData, GBA_SIZE_FLASH1M);
-			p->saveData = NULL;
-		}
-		p->saveSize = 0;
-		if (p->romData) {
-			mappedMemoryFree(p->romData, p->romSize);
-			p->romData = NULL;
 		}
 	}
 	if (sp->linkAttached) {
 		GBASIOLockstepCoordinatorDeinit(&sp->coordinator);
-		sp->linkAttached = false;
 	}
-	sp->nPlayers = 0;
+	for (int i = 0; i < sp->nPlayers; ++i) {
+		struct sp_player* p = &sp->players[i];
+		if (p->videoBuf) {
+			mappedMemoryFree(p->videoBuf, SP_VIDEO_W * SP_VIDEO_H * BYTES_PER_PIXEL);
+		}
+		if (p->snapshot) {
+			mappedMemoryFree(p->snapshot, SP_VIDEO_W * SP_VIDEO_H * BYTES_PER_PIXEL);
+		}
+		if (p->saveData) {
+			if (sp->saveAccepted && p->saveWritable && p->savePath[0]) {
+				_spWriteSave(p, i);
+			}
+			mappedMemoryFree(p->saveData, p->saveSize);
+		}
+		if (p->romData) {
+			mappedMemoryFree(p->romData, p->romSize);
+		}
+	}
+	memset(sp, 0, sizeof(*sp));
 }
 
 void sp_set_fs_assist(struct sp_manager* sp, bool on) {
@@ -279,9 +537,10 @@ void sp_set_fs_assist(struct sp_manager* sp, bool on) {
 }
 
 void sp_reset(struct sp_manager* sp) {
+	sp->stallRun = 0;
+	sp->stepCapRun = 0;
 	for (int i = 0; i < sp->nPlayers; ++i) {
 		sp->players[i].asleep = false;
-		sp->players[i].lastFrameCounter = sp->players[i].core->frameCounter(sp->players[i].core);
 	}
 	/* The coordinator carries round state across a reset; tear the link layer
 	 * down cleanly and re-attach (mirrors the app's mgs_reset_sio after state
@@ -301,8 +560,12 @@ void sp_reset(struct sp_manager* sp) {
 		GBASIOLockstepCoordinatorSetFSSuppressed(&sp->coordinator, sp->fsSuppressed);
 	}
 	for (int i = 0; i < sp->nPlayers; ++i) {
-		sp->players[i].core->reset(sp->players[i].core);
+		struct sp_player* p = &sp->players[i];
+		p->core->reset(p->core);
+		p->lastFrameCounter = p->core->frameCounter(p->core);
+		p->audioRate = 0;
 	}
+	sp_update_audio_rates(sp);
 	_spLog("[splitscreen] %d players reset", sp->nPlayers);
 }
 
@@ -361,11 +624,14 @@ bool sp_run_frame(struct sp_manager* sp, void (*poll)(void),
 		}
 	}
 	if (steps >= SP_MAX_STEPS && progress) {
-		/* Livelock bailout: leave players on their last complete frames and
-		 * keep the frontend's audio thread alive (log-once would spam; the
-		 * condition is self-reporting via the next frame's snapshot age). */
+		sp->stallRun = 0;
+		if (sp->stepCapRun < 60 && ++sp->stepCapRun == 60) {
+			_spLog("STALL: %d players hit the %d-step frame cap for %u consecutive frames",
+			       n, SP_MAX_STEPS, sp->stepCapRun);
+		}
 		return false;
 	}
+	sp->stepCapRun = 0;
 	if (steps == 0) {
 		/* Every player slept without stepping: the link layer deadlocked
 		 * (all cores asleep waiting on a barrier that nothing will clear --
@@ -841,107 +1107,202 @@ size_t sp_audio(struct sp_manager* sp, enum spAudio source, int16_t* out, size_t
 
 /* ---- Save states ---- */
 
-/* Serialized blob layout: "SPST" | u8 version | u8 nPlayers | u16 pad |
- * u32 coordinatorStateSize | bytes | then each player's mCore state padded to
- * the per-player max. Sizes are fixed at load time so the total never grows. */
-
-#define SP_STATE_MAGIC 0x54535053u /* "SPST" little-endian */
+/* SPST v1 uses native-order u32 fields: magic, version, player count,
+ * then one length per player, the raw mGBA slices, and optional padding. */
+#define SP_STATE_MAGIC 0x54535053u
 #define SP_STATE_VERSION 1
+#define SP_STATE_FLAGS (SAVESTATE_SAVEDATA | SAVESTATE_RTC)
+#define SP_STATE_HEADER_WORDS 3
+#define SP_EXTDATA_HEADER_SIZE (2 * sizeof(uint32_t) + sizeof(uint64_t))
+/* The private wire format in gba/sio/lockstep.c has a fixed-size assertion. */
+#define SP_LOCKSTEP_STATE_SIZE 0x1F0
 
-size_t sp_serialize_size(struct sp_manager* sp) {
-	/* Measure once per session: coordinator state is not independently
-	 * serializable, so pad generously — each core's state plus the header,
-	 * rounded up. The first serialize call fixes the value. */
-	size_t total = 16; /* header */
-	for (int i = 0; i < sp->nPlayers; ++i) {
-		struct VFile* vfm = VFileMemChunk(NULL, 0);
-		mCoreSaveStateNamed(sp->players[i].core, vfm, SAVESTATE_SAVEDATA | SAVESTATE_RTC);
-		total += vfm->size(vfm) + 4096; /* per-player padding for growth */
-		vfm->close(vfm);
+struct sp_state_slice {
+	const uint8_t* data;
+	size_t size;
+};
+
+static size_t _spStateHeaderSize(int nPlayers) {
+	return (SP_STATE_HEADER_WORDS + (size_t) nPlayers) * sizeof(uint32_t);
+}
+
+size_t sp_serialize_size(int nPlayers) {
+	if (nPlayers < 2 || nPlayers > SP_MAX_PLAYERS) {
+		return 0;
 	}
-	/* Coordinator bookkeeping is small (a table + event queues); its content
-	 * is rebuilt on unserialize via a driver reset, see below. */
-	return total;
+	/* mCoreSaveStateNamed emits savedata, generic RTC (no custom source),
+	 * and lockstep state with its driver ID. The software renderer emits
+	 * no payload and these flags omit metadata, cheats and screenshots.
+	 * The extdata table includes one terminating entry. */
+	const size_t sliceCapacity = sizeof(struct GBASerializedState) + GBA_SIZE_FLASH1M
+	    + sizeof(struct mRTCGenericState) + sizeof(uint32_t) + SP_LOCKSTEP_STATE_SIZE
+	    + 4 * SP_EXTDATA_HEADER_SIZE;
+	return _spStateHeaderSize(nPlayers) + (size_t) nPlayers * sliceCapacity;
+}
+
+/* Walk the raw mGBA extdata table. With extdata == NULL, validate the
+ * entire table without allocating or touching a core. */
+static bool _spStateExtdata(const struct sp_state_slice* slice, struct mStateExtdata* extdata) {
+	size_t offset = sizeof(struct GBASerializedState);
+	if (slice->size == offset) {
+		return true; /* No extdata. */
+	}
+	size_t firstPayload = slice->size;
+	while (firstPayload - offset >= SP_EXTDATA_HEADER_SIZE) {
+		uint32_t rawTag, rawLength, tag, length;
+		uint64_t rawPos, pos;
+		/* The SPST slice itself need not be aligned. */
+		memcpy(&rawTag, slice->data + offset, sizeof(rawTag));
+		memcpy(&rawLength, slice->data + offset + sizeof(rawTag), sizeof(rawLength));
+		memcpy(&rawPos, slice->data + offset + sizeof(rawTag) + sizeof(rawLength), sizeof(rawPos));
+		LOAD_32LE(tag, 0, &rawTag);
+		LOAD_32LE(length, 0, &rawLength);
+		LOAD_64LE(pos, 0, &rawPos);
+		offset += SP_EXTDATA_HEADER_SIZE;
+		if (tag == EXTDATA_NONE) {
+			return true;
+		}
+		if (!length || length > INT32_MAX || pos < offset || pos > slice->size ||
+		    length > slice->size - pos ||
+		    (tag == EXTDATA_SAVEDATA && length > GBA_SIZE_FLASH1M)) {
+			return false;
+		}
+		if (pos < firstPayload) {
+			firstPayload = (size_t) pos;
+		}
+		if (extdata && tag < EXTDATA_MAX) {
+			struct mStateExtdataItem item = { .size = (int32_t) length, .data = malloc(length), .clean = free };
+			if (!item.data) {
+				return false;
+			}
+			memcpy(item.data, slice->data + (size_t) pos, length);
+			mStateExtdataPut(extdata, tag, &item);
+		}
+	}
+	return false;
+}
+
+static int _spParseState(const void* data, size_t size, struct sp_state_slice slices[SP_MAX_PLAYERS]) {
+	uint32_t header[SP_STATE_HEADER_WORDS];
+	if (!data || size < sizeof(header)) {
+		return 0;
+	}
+	memcpy(header, data, sizeof(header));
+	if (header[0] != SP_STATE_MAGIC || header[1] != SP_STATE_VERSION ||
+	    header[2] < 2 || header[2] > SP_MAX_PLAYERS) {
+		return 0;
+	}
+	int nPlayers = (int) header[2];
+	size_t offset = _spStateHeaderSize(nPlayers);
+	if (offset > size) {
+		return 0;
+	}
+	const uint8_t* bytes = data;
+	for (int i = 0; i < nPlayers; ++i) {
+		uint32_t len;
+		memcpy(&len, bytes + sizeof(header) + (size_t) i * sizeof(len), sizeof(len));
+		if (len < sizeof(struct GBASerializedState) || len > size - offset) {
+			return 0;
+		}
+		slices[i].data = bytes + offset;
+		slices[i].size = len;
+		if (!_spStateExtdata(&slices[i], NULL)) {
+			return 0;
+		}
+		offset += len;
+	}
+	return nPlayers;
+}
+
+int sp_state_player_count(const void* data, size_t size) {
+	struct sp_state_slice slices[SP_MAX_PLAYERS];
+	return _spParseState(data, size, slices);
 }
 
 bool sp_serialize(struct sp_manager* sp, void* data, size_t size) {
-	/* Layout: u32 magic | u32 version | u32 nPlayers | u32 sliceLen[nPlayers]
-	 * | per-player slices (mGBA core state + extdata). Slice lengths live in
-	 * the header because mGBA's core state is a raw struct with no in-band
-	 * size, and extdata after it is variable-length. */
-	size_t headerSize = 3 * sizeof(uint32_t) + (size_t) sp->nPlayers * sizeof(uint32_t);
-	if (size < headerSize) {
+	size_t offset = _spStateHeaderSize(sp->nPlayers);
+	if (!data || size < offset) {
 		return false;
 	}
-	/* mCoreSaveStateNamed/Named seek the target VFile to 0, so every player is
-	 * saved to a scratch VFile first and the slices are concatenated here. */
-	uint32_t header[3] = { SP_STATE_MAGIC, SP_STATE_VERSION, (uint32_t) sp->nPlayers };
-	memcpy(data, header, sizeof(header));
-	size_t offset = headerSize;
-	bool ok = true;
-	for (int i = 0; i < sp->nPlayers && ok; ++i) {
+	uint32_t header[] = { SP_STATE_MAGIC, SP_STATE_VERSION, (uint32_t) sp->nPlayers };
+	uint8_t* bytes = data;
+	memcpy(bytes, header, sizeof(header));
+	for (int i = 0; i < sp->nPlayers; ++i) {
 		struct VFile* vfm = VFileMemChunk(NULL, 0);
-		ok = mCoreSaveStateNamed(sp->players[i].core, vfm, SAVESTATE_SAVEDATA | SAVESTATE_RTC);
-		ssize_t n = ok ? vfm->size(vfm) : 0;
-		if (ok && offset + (size_t) n > size) {
-			_spLog("serialize: player %d needs %zd bytes, %zu left", i, n, size - offset);
-			ok = false;
+		if (!vfm) {
+			return false;
 		}
-		if (ok) {
-			vfm->seek(vfm, 0, SEEK_SET);
-			vfm->read(vfm, (char*) data + offset, n);
-			uint32_t len = (uint32_t) n;
-			memcpy((char*) data + 3 * sizeof(uint32_t) + (size_t) i * sizeof(len), &len, sizeof(len));
-			offset += n;
-		}
+		bool saved = mCoreSaveStateNamed(sp->players[i].core, vfm, SP_STATE_FLAGS);
+		ssize_t n = saved ? vfm->size(vfm) : 0;
+		bool ok = n > 0 && (uint64_t) n <= UINT32_MAX && (size_t) n <= size - offset &&
+		    vfm->seek(vfm, 0, SEEK_SET) == 0 && vfm->read(vfm, bytes + offset, n) == n;
 		vfm->close(vfm);
+		if (!ok) {
+			_spLog("serialize: player %d failed to write state (%zd bytes, %zu available)", i + 1, n, size - offset);
+			return false;
+		}
+		struct sp_state_slice slice = { bytes + offset, (size_t) n };
+		if (!_spStateExtdata(&slice, NULL)) {
+			return false;
+		}
+		uint32_t len = (uint32_t) n;
+		memcpy(bytes + sizeof(header) + (size_t) i * sizeof(len), &len, sizeof(len));
+		offset += len;
 	}
-	if (ok) {
-		/* Pad the remainder (size must never shrink between frames). */
-		memset((char*) data + offset, 0, size - offset);
+	memset(bytes + offset, 0, size - offset);
+	return true;
+}
+
+static bool _spRestorePlayer(struct mCore* core, const struct sp_state_slice* slice,
+                             struct GBASerializedState* state) {
+	struct mStateExtdata extdata;
+	mStateExtdataInit(&extdata);
+	memcpy(state, slice->data, sizeof(*state));
+	/* The upstream named loader ignores errors from extra-state (including
+	 * the link driver), battery restore and RTC. Propagate those failures. */
+	bool ok = _spStateExtdata(slice, &extdata) && core->loadState(core, state) &&
+	    core->loadExtraState(core, &extdata);
+	struct mStateExtdataItem item;
+	if (ok && mStateExtdataGet(&extdata, EXTDATA_SAVEDATA, &item) && item.data) {
+		ok = core->savedataRestore(core, item.data, item.size, SP_STATE_FLAGS & SAVESTATE_SAVEDATA);
 	}
+	if (ok && (SP_STATE_FLAGS & SAVESTATE_RTC) && core->rtc.d.deserialize &&
+	    mStateExtdataGet(&extdata, EXTDATA_RTC, &item) && item.data) {
+		ok = core->rtc.d.deserialize(&core->rtc.d, &item);
+	}
+	mStateExtdataDeinit(&extdata);
 	return ok;
 }
 
 bool sp_unserialize(struct sp_manager* sp, const void* data, size_t size) {
-	/* Layout must match sp_serialize: u32 magic | u32 version | u32 nPlayers
-	 * | u32 sliceLen[nPlayers] | per-player slices (core state + extdata). */
-	size_t headerSize = 3 * sizeof(uint32_t) + (size_t) sp->nPlayers * sizeof(uint32_t);
-	uint32_t header[3];
-	if (size < headerSize) {
+	struct sp_state_slice slices[SP_MAX_PLAYERS];
+	int count = _spParseState(data, size, slices);
+	if (!count || count != sp->nPlayers) {
 		return false;
 	}
-	memcpy(header, data, sizeof(header));
-	if (header[0] != SP_STATE_MAGIC || header[1] != SP_STATE_VERSION ||
-	    (int) header[2] != sp->nPlayers) {
-		_spLog("unserialize: header mismatch (magic=%08x ver=%u n=%u want n=%d)",
-		       header[0], header[1], header[2], sp->nPlayers);
+	struct GBASerializedState* state = malloc(sizeof(*state));
+	if (!state) {
 		return false;
 	}
-	size_t offset = headerSize;
-	for (int i = 0; i < sp->nPlayers; ++i) {
-		uint32_t len;
-		memcpy(&len, (const char*) data + 3 * sizeof(uint32_t) + (size_t) i * sizeof(len),
-		       sizeof(len));
-		if (offset + len > size) {
-			_spLog("unserialize: player %d slice %u overruns buffer", i, len);
+	for (int i = 0; i < count; ++i) {
+		if (!_spRestorePlayer(sp->players[i].core, &slices[i], state)) {
+			_spLog("unserialize: player %d failed to restore", i + 1);
+			free(state);
 			return false;
 		}
-		struct VFile* vfm = VFileFromConstMemory((const char*) data + offset, len);
-		bool ok = mCoreLoadStateNamed(sp->players[i].core, vfm, SAVESTATE_SAVEDATA | SAVESTATE_RTC);
-		vfm->close(vfm);
-		if (!ok) {
-			_spLog("unserialize: player %d failed at offset %zu", i, offset);
-			return false;
-		}
-		offset += len;
 	}
-	/* NOTE: no coordinator reset here. The lockstep driver serializes its full
-	 * state through each core's savestate (player queues, cycle offsets, sleep
-	 * flags, and — via player 0 — the coordinator bookkeeping), so the link
-	 * resumes exactly as saved. Recreating the coordinator would free the
-	 * GBASIOLockstepPlayer objects the drivers still reference by lockstepId,
-	 * crashing the next SIO event (and losing the link state besides). */
+	free(state);
+
+	/* Player 1's link state has already restored the shared coordinator. */
+	sp->stallRun = 0;
+	sp->stepCapRun = 0;
+	for (int i = 0; i < count; ++i) {
+		struct sp_player* p = &sp->players[i];
+		p->lastFrameCounter = p->core->frameCounter(p->core);
+		p->audioRate = 0;
+		mAudioBufferClear(p->audio);
+	}
+	sp_update_audio_rates(sp);
 	return true;
 }
 
