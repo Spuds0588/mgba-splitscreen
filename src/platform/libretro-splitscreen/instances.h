@@ -16,6 +16,7 @@
 #include "libretro.h"
 
 #include <mgba-util/common.h>
+#include <mgba-util/vfs.h>
 
 CXX_GUARD_START
 
@@ -26,6 +27,7 @@ CXX_GUARD_START
 #define SP_MAX_PLAYERS 4
 #define SP_VIDEO_W 240
 #define SP_VIDEO_H 160
+#define SP_DEFAULT_AUDIO_RATE 32768
 
 /* Per-screen player overlays (ported from the app's screen-cell styling):
  * a 3px inset outline in the player's color plus a bottom-right P-number
@@ -73,6 +75,7 @@ struct sp_player {
 	mColor* videoBuf;          /* the core renders here (RGB565, stride 240) */
 	mColor* snapshot;          /* last COMPLETE frame (tear-free composite source) */
 	struct mAudioBuffer* audio;
+	unsigned audioRate;
 	struct GBASIOLockstepDriver driver;
 	bool asleep;
 	int playerId;              /* wire id assigned by the coordinator */
@@ -82,6 +85,8 @@ struct sp_player {
 	size_t romSize;
 	void* saveData;            /* per-player battery RAM (flash-sized) */
 	size_t saveSize;
+	char savePath[PATH_MAX];
+	bool saveWritable;
 };
 
 struct sp_manager {
@@ -91,6 +96,8 @@ struct sp_manager {
 	bool linkAttached;         /* true when nPlayers > 1 (link wired up) */
 	bool fsSuppressed;         /* host FS-assist policy, re-applied on reset */
 	unsigned stallRun;         /* consecutive 0-step frames (stall watchdog) */
+	unsigned stepCapRun;       /* consecutive step-cap bailouts */
+	bool saveAccepted;         /* only a committed session can write saves */
 	/* Audio pacing + post-processing. EMA is seeded at load from the
 	 * rate-derived samples-per-frame (upstream-mGBA-style pacing); the flags
 	 * are set by libretro.c every frame from core options. */
@@ -115,9 +122,12 @@ struct sp_video {
 
 /* Load `nPlayers` copies of `rom` (all players may share the same source
  * buffer; each player gets its own memory copy + save). Returns true on
- * success; on failure sp_deinit leaves the manager zeroed. */
+ * success from a fresh or retired manager. The save base is optional.
+ * Shared slots can inherit save data and write permissions from outgoing. */
 bool sp_load(struct sp_manager* sp, int nPlayers, const void* rom, size_t romSize,
-             struct sp_video* vid);
+             const char* saveBase, const struct sp_manager* outgoing);
+void sp_save_base(char base[PATH_MAX], const char* romPath, const char* saveDir);
+void sp_accept(struct sp_manager* sp);
 
 /* Deinit everything (safe on a zeroed manager). */
 void sp_deinit(struct sp_manager* sp);
@@ -140,13 +150,15 @@ void sp_composite(struct sp_manager* sp, struct sp_video* vid, bool overlays);
 /* Read up to `samples` stereo frames of mixed audio into out; returns frames.
  * `source` picks whose mix (players 0..3) or SP_AUDIO_MIX for a blend. */
 size_t sp_audio(struct sp_manager* sp, enum spAudio source, int16_t* out, size_t samples);
+void sp_update_audio_rates(struct sp_manager* sp);
 
 /* Wire the FS assist default (SetFSSuppressed) after a (re)attach. */
 void sp_set_fs_assist(struct sp_manager* sp, bool on);
 
 /* Deterministic save-state serialization: coordinator + every core, padded to
  * a fixed size (retro_serialize_size must never shrink mid-session). */
-size_t sp_serialize_size(struct sp_manager* sp);
+size_t sp_serialize_size(int nPlayers);
+int sp_state_player_count(const void* data, size_t size);
 bool sp_serialize(struct sp_manager* sp, void* data, size_t size);
 bool sp_unserialize(struct sp_manager* sp, const void* data, size_t size);
 
