@@ -7,7 +7,7 @@
  * mgba-splitscreen libretro core: 2-4 linked mGBA GBA cores inside ONE core
  * instance, linked over the lockstep SIO coordinator (the same driver the
  * web/desktop apps drive). Multiplayer only: a single-ROM load boots an
- * in-core "how many players?" menu (2-4, driven by Player 1) — see
+ * in-core "how many players?" menu (2-4, driven by Player 1) - see
  * instances_menu.c; multi-ROM subsystem loads (GBA Link 2/3/4 Player) boot
  * their declared count directly; the Players per ROM core option is the
  * menu's persisted default.
@@ -39,12 +39,20 @@ static retro_input_poll_t inputPollCallback;
 static retro_input_state_t inputCallback;
 static retro_log_printf_t logCallback;
 
-static struct sp_manager sp;
+/* Each manager stays at a fixed address while its link drivers are alive. */
+static struct sp_manager managers[2];
+static struct sp_manager* sp = &managers[0];
 static struct sp_video vid;
 static void* romCopy;       /* single-ROM quick path: the shared ROM bytes */
 static size_t romCopySize;
-static char romPath[PATH_MAX];
-static bool havePath;
+enum sp_content_mode {
+	SP_CONTENT_NONE,
+	SP_CONTENT_SINGLE_ROM,
+	SP_CONTENT_SUBSYSTEM,
+};
+static enum sp_content_mode contentMode;
+static char saveBase[PATH_MAX];
+static size_t stateCapacity;
 static bool pendingLoad;    /* deferred until first retro_run (options ready) */
 static int pendingPlayers;
 static bool menuActive;     /* in-core boot menu (single-ROM quick path) */
@@ -60,7 +68,9 @@ static bool fsAssistOpt = false;
 static bool overlaysOpt = true;
 static bool lowPassOpt = false;  /* audio post: single-pole low-pass */
 static bool limiterOpt = true;   /* audio post: soft-knee limiter */
-static unsigned advertisedRate; /* audio rate last sent via SET_SYSTEM_AV_INFO */
+static unsigned advertisedRate = SP_DEFAULT_AUDIO_RATE;
+static double silenceFraction;
+static const double videoFps = 16777272.0 / 280896.0;
 static bool coreOptionsChanged; /* option visibility changed since last poll */
 
 /* The upstream keymap order: libretro pad -> GBA keymask bit. */
@@ -222,7 +232,7 @@ static void _initOptionDefs(void) {
  * frontend's update-display poll and once right after a load). Returns
  * whether visibility changed since the last call, per the libretro spec. */
 static bool _updateOptionVisibility(void) {
-	int n = sp.nPlayers ? sp.nPlayers : pendingPlayers;
+	int n = sp->nPlayers ? sp->nPlayers : pendingPlayers;
 	struct retro_core_option_display d;
 	d.visible = n > 1;
 	d.key = "splitscreen_focus_player";
@@ -267,8 +277,8 @@ static const struct retro_subsystem_info _subsystems[] = {
 };
 
 static void _applyFsAssist(void) {
-	if (sp.linkAttached) {
-		sp_set_fs_assist(&sp, fsAssistOpt);
+	if (sp->linkAttached) {
+		sp_set_fs_assist(sp, fsAssistOpt);
 	}
 }
 
@@ -380,7 +390,7 @@ static void _readOptions(void) {
 
 	/* A persisted value may name a view the current session cannot show (e.g.
 	 * a saved quadrant layout after dropping to 2 players); fall back to Auto. */
-	if (!_layoutValidFor((int) sp.nPlayers ? (int) sp.nPlayers : pendingPlayers, layoutOpt)) {
+	if (!_layoutValidFor(sp->nPlayers ? sp->nPlayers : pendingPlayers, layoutOpt)) {
 		layoutOpt = SP_LAYOUT_AUTO;
 	}
 
@@ -400,7 +410,7 @@ static void _readOptions(void) {
 static unsigned baseWidth, baseHeight; /* geometry the aspect was built from */
 
 static void _applyGeometry(void) {
-	int n = sp.nPlayers ? sp.nPlayers : pendingPlayers;
+	int n = sp->nPlayers ? sp->nPlayers : pendingPlayers;
 	unsigned wantW, wantH;
 	switch (layoutOpt) {
 	case SP_LAYOUT_2X1:
@@ -448,49 +458,115 @@ static void _applyGeometry(void) {
 		info.geometry.aspect_ratio = wantW / (double) wantH;
 		info.geometry.max_width = SP_MAX_W;
 		info.geometry.max_height = SP_MAX_H;
+		advertisedRate = (unsigned) info.timing.sample_rate;
 		environCallback(RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO, &info);
 		lastWidth = wantW;
 		lastHeight = wantH;
 		baseWidth = wantW;
 		baseHeight = wantH;
 	}
-	if (vid.width != wantW || vid.height != wantH) {
-		vid.width = wantW;
-		vid.height = wantH;
-		size_t need = wantW * wantH * BYTES_PER_PIXEL;
-		if (vid.outSize < need) {
-			free(vid.out);
-			vid.out = malloc(need);
-			vid.outSize = need;
-		}
-	}
+	vid.width = wantW;
+	vid.height = wantH;
+	vid.outSize = (size_t) wantW * wantH * BYTES_PER_PIXEL;
 }
 
-static void _geometryFromPlayers(int n) {
-	/* Set vid geometry + buffer BEFORE the first composite. */
-	lastWidth = 0;
-	lastHeight = 0;
-	vid.width = 0;
-	vid.height = 0;
-	pendingPlayers = n;
-	_applyGeometry();
+static void _clearContent(void) {
+	sp_deinit(sp);
+	free(romCopy);
+	romCopy = NULL;
+	romCopySize = 0;
+	free(vid.out);
+	memset(&vid, 0, sizeof(vid));
+	contentMode = SP_CONTENT_NONE;
+	saveBase[0] = '\0';
+	stateCapacity = 0;
+	pendingLoad = false;
+	menuActive = false;
+	pendingPlayers = 0;
+	baseWidth = baseHeight = 0;
+	lastWidth = lastHeight = 0;
+	advertisedRate = SP_DEFAULT_AUDIO_RATE;
+	silenceFraction = 0;
 }
 
-static bool _doLoad(int nPlayers, const void* data, size_t size, const char* path) {
-	if (!sp_load(&sp, nPlayers, data, size, &vid)) {
+static bool _copyContent(const struct retro_game_info* game, enum sp_content_mode mode,
+                         int nPlayers) {
+	if (!game || !game->data || !game->size) {
 		return false;
 	}
-	advertisedRate = sp.players[0].core->audioSampleRate(sp.players[0].core);
-	_geometryFromPlayers(nPlayers);
-	_applyFsAssist();
-	_setLayoutValues(nPlayers); /* rebuild the menu for this session size */
+	void* copy = malloc(game->size);
+	mColor* output = malloc(SP_MAX_W * SP_MAX_H * BYTES_PER_PIXEL);
+	if (!copy || !output) {
+		free(copy);
+		free(output);
+		return false;
+	}
+	memcpy(copy, game->data, game->size);
+	_clearContent();
+	romCopy = copy;
+	romCopySize = game->size;
+	vid.out = output;
+	contentMode = mode;
+	pendingPlayers = nPlayers;
+	pendingLoad = true;
+	stateCapacity = sp_serialize_size(mode == SP_CONTENT_SINGLE_ROM ? SP_MAX_PLAYERS : nPlayers);
+	return true;
+}
+
+static void _commitSession(struct sp_manager* ready) {
+	struct sp_manager* outgoing = sp;
+	sp = ready;
+	if (outgoing != ready) {
+		sp_deinit(outgoing);
+	}
+	sp_accept(sp);
+	pendingLoad = false;
+	menuActive = false;
+	pendingPlayers = 0;
+	silenceFraction = 0;
+	_readOptions();
+	lastWidth = lastHeight = 0; /* Send the accepted session's geometry and rate. */
+	_applyGeometry();
+	_setLayoutValues(sp->nPlayers);
 	_updateOptionVisibility();
 	char msg[96];
-	snprintf(msg, sizeof(msg), "loaded %d player%s%s", nPlayers,
-	         nPlayers == 1 ? " (single mode)" : " linked",
-	         nPlayers > 1 ? " (per-viewer views active)" : "");
+	snprintf(msg, sizeof(msg), "loaded %d linked players (per-viewer views active)", sp->nPlayers);
 	_spLogLine(msg);
+}
+
+static bool _doLoad(int nPlayers) {
+	if (!sp_load(sp, nPlayers, romCopy, romCopySize, saveBase, NULL)) {
+		_clearContent();
+		return false;
+	}
+	_commitSession(sp);
 	return true;
+}
+
+static void _updateAudioTiming(void) {
+	sp_update_audio_rates(sp);
+	unsigned rate = sp->players[0].audioRate;
+	if (rate != advertisedRate) {
+		struct retro_system_av_info info;
+		retro_get_system_av_info(&info);
+		advertisedRate = rate;
+		environCallback(RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO, &info);
+	}
+}
+
+static void _sendSilence(void) {
+	if (!audioCallback) {
+		return;
+	}
+	static const int16_t silence[SP_AUDIO_MAX_FRAMES * 2];
+	double frames = silenceFraction + advertisedRate / videoFps;
+	size_t remaining = (size_t) frames;
+	silenceFraction = frames - remaining;
+	while (remaining) {
+		size_t chunk = remaining < SP_AUDIO_MAX_FRAMES ? remaining : SP_AUDIO_MAX_FRAMES;
+		audioCallback(silence, chunk);
+		remaining -= chunk;
+	}
 }
 
 /* ---- libretro API ---- */
@@ -577,10 +653,8 @@ void retro_get_system_av_info(struct retro_system_av_info* info) {
 	 * SOUNDBIAS (Mario Kart Super Circuit does at boot), which changes the
 	 * emulator's production rate (32768 -> 65536 Hz). Advertising a stale
 	 * rate makes the frontend's audio pacing wedge retro_run entirely. */
-	info->timing.fps = 16777272.0f / 280896.0f;
-	info->timing.sample_rate = sp.nPlayers
-	                               ? (double) sp.players[0].core->audioSampleRate(sp.players[0].core)
-	                               : 32768.0;
+	info->timing.fps = videoFps;
+	info->timing.sample_rate = sp->nPlayers ? sp->players[0].audioRate : SP_DEFAULT_AUDIO_RATE;
 }
 
 void retro_init(void) {
@@ -613,8 +687,7 @@ void retro_init(void) {
 	}
 	spLogCallback = _spLogLine;
 
-	memset(&sp, 0, sizeof(sp));
-	memset(&vid, 0, sizeof(vid));
+	_clearContent();
 	vid.layout = SP_LAYOUT_AUTO;
 	vid.audio = SP_AUDIO_P1;
 	_initOptionDefs();
@@ -625,12 +698,7 @@ void retro_init(void) {
 }
 
 void retro_deinit(void) {
-	sp_deinit(&sp);
-	free(vid.out);
-	memset(&vid, 0, sizeof(vid));
-	free(romCopy);
-	romCopy = NULL;
-	romCopySize = 0;
+	_clearContent();
 }
 
 void retro_reset(void) {
@@ -638,7 +706,7 @@ void retro_reset(void) {
 	 * to a full SIO teardown+rebuild, which only this path or retro_unload_game
 	 * can produce. Log which one the frontend asked for. */
 	_spLogLine("frontend requested RESET (retro_reset)");
-	sp_reset(&sp);
+	sp_reset(sp);
 	menuActive = false; /* a reset restarts the game, not the boot menu */
 }
 
@@ -658,25 +726,20 @@ void retro_run(void) {
 		_applyGeometry(); /* 480x160 menu canvas before the first draw */
 		spMenuFrame(&vid, inputPollCallback, _readKeys);
 		videoCallback(vid.out, vid.width, vid.height, vid.width * BYTES_PER_PIXEL);
+		_sendSilence();
 		if (spMenuTakeConfirmed()) {
-			menuActive = false;
-			pendingLoad = false; /* the menu-take IS the load; don't re-run the deferred one */
-			pendingPlayers = spMenuSelection();
-			if (!_doLoad(pendingPlayers, romCopy, romCopySize, havePath ? romPath : NULL)) {
+			if (!_doLoad(spMenuSelection())) {
 				_spLogLine("ERROR: load failed after menu; refusing to run");
 			}
 		}
 		return;
 	}
-	if (pendingLoad) {
-		pendingLoad = false;
-		if (!_doLoad(pendingPlayers, romCopy, romCopySize, havePath ? romPath : NULL)) {
-			_spLogLine("ERROR: load failed; refusing to run");
-			return;
-		}
+	if (pendingLoad && !_doLoad(pendingPlayers)) {
+		_spLogLine("ERROR: load failed; refusing to run");
+		return;
 	}
 
-	if (!sp.nPlayers) {
+	if (!sp->nPlayers) {
 		return;
 	}
 
@@ -686,71 +749,37 @@ void retro_run(void) {
 	vid.audio = audioOpt;
 	vid.focused = focusedOpt;
 	vid.overlays = overlaysOpt;
-	sp.lowPass = lowPassOpt;
-	sp.limiter = limiterOpt;
+	sp->lowPass = lowPassOpt;
+	sp->limiter = limiterOpt;
 	_applyGeometry();
 
-	/* A SOUNDBIAS rewrite can change the audio production rate mid-game;
-	 * if it moved, re-advertise timing so the frontend resamples correctly
-	 * (upstream core does the same via the audioRateChanged AVStream). */
-	unsigned rate = sp.players[0].core->audioSampleRate(sp.players[0].core);
-	if (rate != advertisedRate) {
-		advertisedRate = rate;
-		/* SOUNDBIAS rewrites change the production rate (32768 -> 65536 Hz).
-		 * Re-size every player's audio buffer for the new rate and re-seed the
-		 * drain EMA so there is no backlog/dropout while the average re-learns
-		 * (upstream only re-advertises AV info and rides out buffer-full
-		 * drops for ~3 s; our GBAAudioResizeBuffer path resizes live). */
-		size_t samplesPerFrame = (size_t) (((uint64_t) rate
-			* (uint64_t) sp.players[0].core->frameCycles(sp.players[0].core))
-			/ (uint64_t) sp.players[0].core->frequency(sp.players[0].core)) + 1;
-		size_t internal = samplesPerFrame * 2;
-		if (internal > 0x4000) {
-			internal = 0x4000;
-		}
-		for (int i = 0; i < sp.nPlayers; ++i) {
-			sp.players[i].core->setAudioBufferSize(sp.players[i].core, internal);
-			sp.audioEma[i] = (float) samplesPerFrame;
-		}
-		sp.samplesPerFrame = samplesPerFrame;
-		struct retro_system_av_info info;
-		retro_get_system_av_info(&info);
-		environCallback(RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO, &info);
-	}
+	/* Even a step-cap bailout still presents the last complete snapshots. */
+	sp_run_frame(sp, inputPollCallback, _readKeys);
+	_updateAudioTiming();
 
-	if (!sp_run_frame(&sp, inputPollCallback, _readKeys)) {
-		/* Livelock bailout already returned; still present the last frames. */
-	}
-
-	sp_composite(&sp, &vid, overlaysOpt);
+	sp_composite(sp, &vid, overlaysOpt);
 	videoCallback(vid.out, vid.width, vid.height, vid.width * BYTES_PER_PIXEL);
 
 	int16_t mix[SP_AUDIO_MAX_FRAMES * 2];
-	size_t produced = sp_audio(&sp, audioOpt, mix, SP_AUDIO_MAX_FRAMES);
-	if (produced && audioCallback) {
+	size_t produced = sp_audio(sp, audioOpt, mix, SP_AUDIO_MAX_FRAMES);
+	if (!produced) {
+		_sendSilence();
+	} else if (audioCallback) {
 		audioCallback(mix, produced);
 	}
 }
 
 bool retro_load_game(const struct retro_game_info* game) {
-	/* Copy the ROM now (need_fullpath=false guarantees game->data), defer the
-	 * heavy N-instance construction until retro_run: the frontend's core
-	 * options are only reliable after the load call returns. */
-	romCopySize = game->size;
-	romCopy = malloc(romCopySize);
-	memcpy(romCopy, game->data, romCopySize);
-	if (game->path) {
-		snprintf(romPath, sizeof(romPath), "%s", game->path);
-		havePath = true;
-	} else {
-		havePath = false;
+	/* Retain the ROM so the boot menu or an incoming state can choose the count. */
+	if (!_copyContent(game, SP_CONTENT_SINGLE_ROM, 2)) {
+		return false;
 	}
+	const char* saveDir = NULL;
+	if (!environCallback(RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY, &saveDir)) {
+		saveDir = NULL;
+	}
+	sp_save_base(saveBase, game->path, saveDir);
 	_readOptions();
-	/* Quick path: N copies of this one ROM. The count is chosen on the boot
-	 * menu (defaulting to the persisted option) instead of requiring a trip
-	 * to Core Options on every load. */
-	pendingPlayers = 2;
-	pendingLoad = true;
 	menuActive = true;
 	spMenuStart(playersOpt);
 	return true;
@@ -772,46 +801,23 @@ bool retro_load_game_special(unsigned game_type, const struct retro_game_info* i
 		_spLogLine("unsupported subsystem type");
 		return false;
 	}
-	if (num_info < (size_t) n) {
+	if (!info || num_info < (size_t) n) {
 		char msg[96];
 		snprintf(msg, sizeof(msg), "subsystem needs %d ROMs, got %u", n, (unsigned) num_info);
 		_spLogLine(msg);
 		return false;
 	}
-	/* All entries must be GBA ROMs; player 1's is the primary content. */
-	size_t size = info[0].size;
-	romCopySize = size;
-	romCopy = malloc(romCopySize);
-	memcpy(romCopy, info[0].data, romCopySize);
-	if (info[0].path) {
-		snprintf(romPath, sizeof(romPath), "%s", info[0].path);
-		havePath = true;
-	} else {
-		havePath = false;
+	/* The declared slots still run copies of the primary ROM. */
+	if (!_copyContent(&info[0], SP_CONTENT_SUBSYSTEM, n)) {
+		return false;
 	}
 	_readOptions();
-	/* Spec edge case: distinct ROMs per player are NOT loaded yet — v1 links
-	 * N copies of the primary ROM (matches the quick path). When we support
-	 * per-player ROMs, _doLoad takes an array. */
-	pendingPlayers = n;
-	pendingLoad = true;
-	menuActive = false; /* subsystem declares its count; no menu */
 	return true;
 }
 
 void retro_unload_game(void) {
-	/* Diagnostic: pairs with the retro_reset line; distinguishes an unload+reload
-	 * cycle (content change, savestate state-load, netplay sync) from a reset. */
 	_spLogLine("frontend requested UNLOAD (retro_unload_game)");
-	sp_deinit(&sp);
-	free(romCopy);
-	romCopy = NULL;
-	romCopySize = 0;
-	free(vid.out);
-	memset(&vid, 0, sizeof(vid));
-	pendingLoad = false;
-	menuActive = false;
-	spMenuStart(playersOpt); /* re-arm; default = the persisted option */
+	_clearContent();
 }
 
 unsigned retro_get_region(void) {
@@ -825,30 +831,39 @@ void retro_set_controller_port_device(unsigned port, unsigned device) {
 }
 
 size_t retro_serialize_size(void) {
-	if (!sp.nPlayers) {
-		return 0;
-	}
-	/* Fixed at first call per session via the padded measure in instances.c:
-	 * the value must never INCREASE during a session, so measure generously. */
-	static size_t cached = 0;
-	if (!cached) {
-		cached = sp_serialize_size(&sp);
-	}
-	return cached;
+	return stateCapacity;
 }
 
 bool retro_serialize(void* data, size_t size) {
-	if (!sp.nPlayers) {
-		return false;
-	}
-	return sp_serialize(&sp, data, size);
+	return sp->nPlayers && sp_serialize(sp, data, size);
 }
 
 bool retro_unserialize(const void* data, size_t size) {
-	if (!sp.nPlayers) {
+	int count = sp_state_player_count(data, size);
+	if (!count) {
 		return false;
 	}
-	return sp_unserialize(&sp, data, size);
+	if (count == sp->nPlayers) {
+		if (!sp_unserialize(sp, data, size)) {
+			return false;
+		}
+		_updateAudioTiming();
+		return true;
+	}
+	if (contentMode != SP_CONTENT_SINGLE_ROM || !romCopy || !romCopySize) {
+		return false;
+	}
+
+	struct sp_manager* candidate = sp == &managers[0] ? &managers[1] : &managers[0];
+	if (!sp_load(candidate, count, romCopy, romCopySize, saveBase, sp)) {
+		return false;
+	}
+	if (!sp_unserialize(candidate, data, size)) {
+		sp_deinit(candidate);
+		return false;
+	}
+	_commitSession(candidate);
+	return true;
 }
 
 void retro_cheat_reset(void) {
@@ -862,15 +877,15 @@ void retro_cheat_set(unsigned index, bool enabled, const char* code) {
 }
 
 void* retro_get_memory_data(unsigned id) {
-	if (!sp.nPlayers) {
+	if (contentMode != SP_CONTENT_SUBSYSTEM || !sp->nPlayers) {
 		return NULL;
 	}
-	return sp_memory_data(&sp, id);
+	return sp_memory_data(sp, id);
 }
 
 size_t retro_get_memory_size(unsigned id) {
-	if (!sp.nPlayers) {
+	if (contentMode != SP_CONTENT_SUBSYSTEM || !sp->nPlayers) {
 		return 0;
 	}
-	return sp_memory_size(&sp, id);
+	return sp_memory_size(sp, id);
 }
