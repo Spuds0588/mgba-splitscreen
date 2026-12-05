@@ -294,6 +294,7 @@ void sp_reset(struct sp_manager* sp) {
 		GBASIOLockstepCoordinatorDeinit(&sp->coordinator);
 		GBASIOLockstepCoordinatorInit(&sp->coordinator);
 		for (int i = 0; i < sp->nPlayers; ++i) {
+			sp->players[i].playerId = i;
 			GBASIOLockstepCoordinatorAttach(&sp->coordinator, &sp->players[i].driver);
 		}
 		/* CoordinatorInit restores library defaults; re-apply the host's
