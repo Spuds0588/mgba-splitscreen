@@ -60,6 +60,8 @@ static bool fsAssistOpt = false;
 static bool overlaysOpt = true;
 static bool lowPassOpt = false;  /* audio post: single-pole low-pass */
 static bool limiterOpt = true;   /* audio post: soft-knee limiter */
+static bool bootMenuOpt = true;  /* "How many players?" screen; off = load at once */
+static bool inLoadGame;          /* inside retro_load_game*: no SET_SYSTEM_AV_INFO yet */
 static unsigned advertisedRate; /* audio rate last sent via SET_SYSTEM_AV_INFO */
 static bool coreOptionsChanged; /* option visibility changed since last poll */
 
@@ -125,6 +127,9 @@ static struct retro_core_option_v2_definition _optionDefs[] = {
 	  NULL, NULL, { { NULL, NULL } }, "off" },
 	{ "splitscreen_overlays", "Player outlines & badges", NULL,
 	  "Colored border and P-number tag on each player's screen (like the app).",
+	  NULL, NULL, { { NULL, NULL } }, "on" },
+	{ "splitscreen_boot_menu", "Ask how many players at start (requires reload)", NULL,
+	  "Off: start at once with 'Players per ROM'. The players are then built during the load, so the frontend can load the battery save and save states work from the first frame.",
 	  NULL, NULL, { { NULL, NULL } }, "on" },
 	{ NULL, NULL, NULL, NULL, NULL, NULL, { { NULL, NULL } }, NULL },
 };
@@ -215,6 +220,7 @@ static void _initOptionDefs(void) {
 	_setValues(&_optionDefs[5], valsLimiter, 2);
 	_setValues(&_optionDefs[6], valsAssist, 2);
 	_setValues(&_optionDefs[7], valsOverlays, 2);
+	_setValues(&_optionDefs[8], valsOverlays, 2); /* boot menu: on|off */
 	_setLayoutValues(0);
 }
 
@@ -378,6 +384,12 @@ static void _readOptions(void) {
 		overlaysOpt = strcmp(var.value, "on") == 0;
 	}
 
+	var.key = "splitscreen_boot_menu";
+	bootMenuOpt = true;
+	if (environCallback(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
+		bootMenuOpt = strcmp(var.value, "off") != 0;
+	}
+
 	/* A persisted value may name a view the current session cannot show (e.g.
 	 * a saved quadrant layout after dropping to 2 players); fall back to Auto. */
 	if (!_layoutValidFor((int) sp.nPlayers ? (int) sp.nPlayers : pendingPlayers, layoutOpt)) {
@@ -437,7 +449,12 @@ static void _applyGeometry(void) {
 		}
 		break;
 	}
-	if (wantW != lastWidth || wantH != lastHeight) {
+	if (inLoadGame) {
+		/* Still inside retro_load_game: the frontend asks for the AV info right
+		 * after the load returns, so just record the size it will get. */
+		lastWidth = baseWidth = wantW;
+		lastHeight = baseHeight = wantH;
+	} else if (wantW != lastWidth || wantH != lastHeight) {
 		struct retro_system_av_info info;
 		retro_get_system_av_info(&info);
 		info.geometry.base_width = wantW;
@@ -530,6 +547,8 @@ void retro_set_environment(retro_environment_t env) {
 				  "Four Swords link handshake assist; off|on" },
 				{ "splitscreen_overlays",
 				  "Player outlines & badges; on|off" },
+				{ "splitscreen_boot_menu",
+				  "Ask how many players at start (requires reload); on|off" },
 				{ NULL, NULL },
 			};
 			environCallback(RETRO_ENVIRONMENT_SET_VARIABLES, vars);
@@ -746,6 +765,19 @@ bool retro_load_game(const struct retro_game_info* game) {
 		havePath = false;
 	}
 	_readOptions();
+	if (!bootMenuOpt) {
+		/* No boot menu: build the players now. RetroArch copies the .srm into
+		 * retro_get_memory_data() and checks retro_serialize_size() right
+		 * after this returns; with the deferred build both were still empty,
+		 * so battery saves never loaded and save states were refused. */
+		menuActive = false;
+		pendingLoad = false;
+		pendingPlayers = playersOpt;
+		inLoadGame = true;
+		bool ok = _doLoad(playersOpt, romCopy, romCopySize, havePath ? romPath : NULL);
+		inLoadGame = false;
+		return ok;
+	}
 	/* Quick path: N copies of this one ROM. The count is chosen on the boot
 	 * menu (defaulting to the persisted option) instead of requiring a trip
 	 * to Core Options on every load. */
@@ -794,9 +826,14 @@ bool retro_load_game_special(unsigned game_type, const struct retro_game_info* i
 	 * N copies of the primary ROM (matches the quick path). When we support
 	 * per-player ROMs, _doLoad takes an array. */
 	pendingPlayers = n;
-	pendingLoad = true;
 	menuActive = false; /* subsystem declares its count; no menu */
-	return true;
+	/* Build now (see retro_load_game): the per-player saves (sav, sav2...)
+	 * are copied in by the frontend right after this returns. */
+	pendingLoad = false;
+	inLoadGame = true;
+	bool ok = _doLoad(n, romCopy, romCopySize, havePath ? romPath : NULL);
+	inLoadGame = false;
+	return ok;
 }
 
 void retro_unload_game(void) {
